@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  build-and-test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Check formatting
+        shell: pwsh
+        run: |
+          $bad = gofmt -l .
+          if ($bad) {
+            Write-Host "gofmt needed for:`n$bad"
+            gofmt -d .
+            exit 1
+          }
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Test
+        run: go test ./...
+
+      - name: Build release executable
+        shell: pwsh
+        run: .\build.ps1 -Version "ci-${{ github.sha }}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: caffeinate-win
+          path: dist/caffeinate.exe
