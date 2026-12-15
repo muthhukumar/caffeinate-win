@@ -29,7 +29,15 @@ import (
 
 // version is overridden at release-build time with
 // -ldflags "-X main.version=<ver>".
-var version = "0.1.0"
+var version = "0.1.1"
+
+// reapplyInterval is how often the held assertions are re-applied. Windows
+// can drop execution-state and power requests across a resume or an AC/DC
+// transition, so periodic re-application makes the hold self-healing
+// instead of silently lapsing (the bug class behind several PowerToys
+// Awake regressions). Re-applying SetThreadExecutionState is idempotent;
+// the power-request backend clears before re-setting for the same reason.
+const reapplyInterval = 30 * time.Second
 
 var (
 	errHelp    = errors.New("help requested")
@@ -100,8 +108,13 @@ Notes/limitations (Windows, by design):
   - Closing the lid, pressing the power button, or an explicit user sleep
     request still sleep the PC. SetThreadExecutionState cannot override them.
   - The API does not stop the screen saver from starting.
-  - Holding ES_SYSTEM_REQUIRED prevents Modern Standby (S0) low-power idle
-    and drains battery on laptops; the assertion is released on exit.
+  - On Modern Standby (S0) laptops, holding the system awake also keeps
+    the machine out of low-power idle and drains battery; assertions are
+    released on exit. On battery-powered Modern Standby systems Windows
+    terminates system/execution power requests 5 minutes after the sleep
+    timeout, so a hold may lapse on battery; it is reliable on AC power.
+    For the most reliable hold on such machines also keep the display on
+    (-d).
   - -m (disk idle) has no Windows equivalent and is ignored with a warning.
 `
 
@@ -622,7 +635,46 @@ func run(args []string) (exitCode int) {
 		status.finishLine()
 	}()
 	logVerbose(cfg, "holding assertion(s): %s", strings.Join(eff.names, ", "))
+
+	// Modern power-request backend, held alongside the legacy execution
+	// state above. On Modern Standby (S0) systems the legacy
+	// ES_SYSTEM_REQUIRED alone only resets the idle timer and does not
+	// keep the machine out of connected standby once the display is off;
+	// PowerRequestSystemRequired + PowerRequestExecutionRequired does.
+	// Failure is a warning, not an error: the legacy assertion may still
+	// be sufficient (e.g. on traditional S3 systems).
+	var pr *powerRequest
+	if created, err := createPowerRequest("caffeinate-win: " + strings.Join(eff.names, ", ")); err != nil {
+		fmt.Fprintf(os.Stderr, "caffeinate: warning: PowerCreateRequest failed, continuing with legacy assertion only: %v\n", err)
+	} else if err := created.apply(eff.state); err != nil {
+		fmt.Fprintf(os.Stderr, "caffeinate: warning: PowerSetRequest failed, continuing with legacy assertion only: %v\n", err)
+		_ = created.close()
+	} else {
+		pr = created
+		defer func() {
+			if err := pr.close(); err != nil {
+				fmt.Fprintf(os.Stderr, "caffeinate: warning: clearing power request failed: %v\n", err)
+			} else {
+				logVerbose(cfg, "released power request(s)")
+			}
+		}()
+		logVerbose(cfg, "holding power request(s): %s", strings.Join(eff.names, ", "))
+	}
+
 	status.startLine()
+
+	// Re-apply both backends periodically so a request dropped across a
+	// resume or AC/DC transition is restored instead of silently lapsing.
+	reapply := func() {
+		if _, err := setExecutionState(esContinuous | eff.state); err != nil {
+			logVerbose(cfg, "re-applying execution state failed: %v", err)
+		}
+		if pr != nil {
+			if err := pr.apply(eff.state); err != nil {
+				logVerbose(cfg, "re-applying power request failed: %v", err)
+			}
+		}
+	}
 
 	sigCh := make(chan os.Signal, 4)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
@@ -638,18 +690,18 @@ func run(args []string) (exitCode int) {
 
 	switch {
 	case len(cfg.command) > 0:
-		return runCommand(cfg, sigCh)
+		return runCommand(cfg, sigCh, reapply)
 	case cfg.waitSet:
-		return waitForPID(cfg, sigCh, timeoutCh, status)
+		return waitForPID(cfg, sigCh, timeoutCh, status, reapply)
 	default:
-		return waitIdle(cfg, sigCh, timeoutCh, status)
+		return waitIdle(cfg, sigCh, timeoutCh, status, reapply)
 	}
 }
 
 // waitIdle holds the assertion until a signal arrives or the timeout
 // expires. It is split out so tests can drive it with an injected signal
 // channel instead of relying on OS console Ctrl+C delivery.
-func waitIdle(cfg config, sigCh <-chan os.Signal, timeoutCh <-chan time.Time, status *statusDisplay) int {
+func waitIdle(cfg config, sigCh <-chan os.Signal, timeoutCh <-chan time.Time, status *statusDisplay, reapply func()) int {
 	logVerbose(cfg, "waiting (Ctrl+C to release)")
 	var ticker *time.Ticker
 	var tickCh <-chan time.Time
@@ -657,6 +709,13 @@ func waitIdle(cfg config, sigCh <-chan os.Signal, timeoutCh <-chan time.Time, st
 		ticker = time.NewTicker(time.Second)
 		defer ticker.Stop()
 		tickCh = ticker.C
+	}
+	var reapplyTicker *time.Ticker
+	var reapplyCh <-chan time.Time
+	if reapply != nil {
+		reapplyTicker = time.NewTicker(reapplyInterval)
+		defer reapplyTicker.Stop()
+		reapplyCh = reapplyTicker.C
 	}
 	for {
 		select {
@@ -668,6 +727,8 @@ func waitIdle(cfg config, sigCh <-chan os.Signal, timeoutCh <-chan time.Time, st
 			return 0
 		case <-tickCh:
 			status.tick()
+		case <-reapplyCh:
+			reapply()
 		}
 	}
 }
@@ -676,7 +737,7 @@ func waitIdle(cfg config, sigCh <-chan os.Signal, timeoutCh <-chan time.Time, st
 // and propagates its exit code. Ctrl+C reaches the command directly (it is in
 // the same console process group), so the first Ctrl+C seen here is only
 // noted; a second one forces termination of a command that ignored the first.
-func runCommand(cfg config, sigCh <-chan os.Signal) int {
+func runCommand(cfg config, sigCh <-chan os.Signal, reapply func()) int {
 	cmd := exec.Command(cfg.command[0], cfg.command[1:]...)
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = os.Stdout
@@ -694,6 +755,14 @@ func runCommand(cfg config, sigCh <-chan os.Signal) int {
 
 	done := make(chan error, 1)
 	go func() { done <- cmd.Wait() }()
+
+	var reapplyTicker *time.Ticker
+	var reapplyCh <-chan time.Time
+	if reapply != nil {
+		reapplyTicker = time.NewTicker(reapplyInterval)
+		defer reapplyTicker.Stop()
+		reapplyCh = reapplyTicker.C
+	}
 
 	signalsSeen := 0
 	for {
@@ -722,6 +791,8 @@ func runCommand(cfg config, sigCh <-chan os.Signal) int {
 			if cmd.Process != nil {
 				_ = cmd.Process.Kill()
 			}
+		case <-reapplyCh:
+			reapply()
 		}
 	}
 }
@@ -729,7 +800,7 @@ func runCommand(cfg config, sigCh <-chan os.Signal) int {
 // waitForPID polls WaitForSingleObject so that signals and the timeout stay
 // responsive. Any failure to open the process (no such pid, access denied)
 // is reported as exit 1 rather than silently releasing the assertion.
-func waitForPID(cfg config, sigCh <-chan os.Signal, timeoutCh <-chan time.Time, status *statusDisplay) int {
+func waitForPID(cfg config, sigCh <-chan os.Signal, timeoutCh <-chan time.Time, status *statusDisplay, reapply func()) int {
 	handle, err := openProcessForWait(cfg.waitPID)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "caffeinate: %v\n", err)
@@ -739,6 +810,7 @@ func waitForPID(cfg config, sigCh <-chan os.Signal, timeoutCh <-chan time.Time, 
 
 	logVerbose(cfg, "waiting for pid %d to exit", cfg.waitPID)
 	lastTick := time.Now()
+	lastReapply := time.Now()
 	for {
 		select {
 		case sig := <-sigCh:
@@ -762,6 +834,10 @@ func waitForPID(cfg config, sigCh <-chan os.Signal, timeoutCh <-chan time.Time, 
 		if status != nil && status.ticking && time.Since(lastTick) >= time.Second {
 			status.tick()
 			lastTick = time.Now()
+		}
+		if reapply != nil && time.Since(lastReapply) >= reapplyInterval {
+			reapply()
+			lastReapply = time.Now()
 		}
 	}
 }

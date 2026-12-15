@@ -509,7 +509,7 @@ func TestStatusDisplayCommandModeSingleLineAndDisabled(t *testing.T) {
 func TestWaitIdleRespondsToSignal(t *testing.T) {
 	sigCh := make(chan os.Signal, 1)
 	done := make(chan int, 1)
-	go func() { done <- waitIdle(config{}, sigCh, nil, nil) }()
+	go func() { done <- waitIdle(config{}, sigCh, nil, nil, nil) }()
 
 	time.Sleep(50 * time.Millisecond)
 	sigCh <- os.Interrupt
@@ -525,7 +525,7 @@ func TestWaitIdleRespondsToSignal(t *testing.T) {
 }
 
 func TestWaitIdleRespondsToTimeout(t *testing.T) {
-	if code := waitIdle(config{}, make(chan os.Signal), time.After(50*time.Millisecond), nil); code != 0 {
+	if code := waitIdle(config{}, make(chan os.Signal), time.After(50*time.Millisecond), nil, nil); code != 0 {
 		t.Errorf("waitIdle on timeout = %d, want 0", code)
 	}
 }
@@ -535,7 +535,7 @@ func TestWaitForPIDRespondsToSignal(t *testing.T) {
 	cfg := config{waitPID: help.cmd.Process.Pid, waitSet: true}
 	sigCh := make(chan os.Signal, 1)
 	done := make(chan int, 1)
-	go func() { done <- waitForPID(cfg, sigCh, nil, nil) }()
+	go func() { done <- waitForPID(cfg, sigCh, nil, nil, nil) }()
 
 	time.Sleep(250 * time.Millisecond)
 	sigCh <- os.Interrupt
@@ -556,7 +556,7 @@ func TestRunCommandSecondSignalTerminatesChild(t *testing.T) {
 	cfg := config{command: []string{"ping.exe", "-n", "31", "127.0.0.1"}}
 	sigCh := make(chan os.Signal, 4)
 	done := make(chan int, 1)
-	go func() { done <- runCommand(cfg, sigCh) }()
+	go func() { done <- runCommand(cfg, sigCh, nil) }()
 
 	// Let the child start, then mimic an impatient user: Ctrl+C once
 	// (child gets it too in a real console and may exit itself), and

@@ -99,9 +99,17 @@ caffeinate -w 1234
   computer to sleep", and this tool respects that.
 - **The screen saver is not stopped by the API** (per Microsoft docs),
   although holding the display assertion resets the display idle timer.
-- **Modern Standby (S0) laptops:** holding `ES_SYSTEM_REQUIRED` prevents
-  entry into low-power idle and drains battery while it runs (the process
-  itself is otherwise idle). Prefer `-t` bounds on battery.
+- **Modern Standby (S0) laptops:** `ES_SYSTEM_REQUIRED` alone only resets
+  the idle timer and does **not** keep an S0 machine out of connected
+  standby once the display goes off (this is the classic PowerToys Awake
+  failure). caffeinate therefore also holds modern
+  `PowerRequestSystemRequired` + `PowerRequestExecutionRequired` power
+  requests for system holds. Two caveats remain, both from Windows itself:
+  on **battery**-powered Modern Standby systems those requests are
+  terminated 5 minutes after the sleep timeout, so a hold can lapse on
+  battery (it is reliable on AC); and keeping the machine out of low-power
+  idle drains battery while it runs. Prefer `-t` bounds on battery, and
+  add `-d` for the most reliable hold.
 - **Disk sleep (`-m`)** has no equivalent API; spinning down disks are not
   prevented, though keeping the system awake usually keeps them busy too.
 - Away mode (`-a`) is a legacy desktop feature; on Modern Standby hardware
@@ -131,15 +139,27 @@ go test ./...
 
 ## How it works
 
-`SetThreadExecutionState(ES_CONTINUOUS | ...)` tells the Windows power
-manager that the calling thread requires the system/display to stay in the
-working state, until the same thread clears it with
-`SetThreadExecutionState(ES_CONTINUOUS)`. The state is per-thread, so the
-Go program pins its main goroutine to a single OS thread
-(`runtime.LockOSThread`) — the set, the wait and the clear all happen there.
-If the process is killed, Windows releases the state automatically when the
-thread dies, so a forgotten `caffeinate` can never wedge the power manager
-beyond its own lifetime.
+Two complementary mechanisms hold everything together:
+
+- `SetThreadExecutionState(ES_CONTINUOUS | ...)` tells the Windows power
+  manager that the calling thread requires the system/display to stay in
+  the working state, until the same thread clears it with
+  `SetThreadExecutionState(ES_CONTINUOUS)`. The state is per-thread, so the
+  Go program pins its main goroutine to a single OS thread
+  (`runtime.LockOSThread`) — the set, the wait and the clear all happen
+  there.
+- `PowerCreateRequest` + `PowerSetRequest` (`PowerRequestSystemRequired`,
+  `PowerRequestDisplayRequired`, `PowerRequestExecutionRequired`,
+  `PowerRequestAwayModeRequired`) — the modern, handle-based requests.
+  The execution request is what actually keeps the process/system out of
+  Modern Standby on S0 hardware. If these calls fail, caffeinate warns
+  and continues with the legacy assertion only.
+
+Both are re-applied every 30 seconds: Windows can drop execution-state or
+power requests across a resume or an AC/DC transition, and re-applying
+turns a silently lapsed hold back into a held one. If the process is
+killed, Windows releases both automatically, so a forgotten `caffeinate`
+can never wedge the power manager beyond its own lifetime.
 
 `-w` waits with `OpenProcess(SYNCHRONIZE)` + `WaitForSingleObject`, polled
 so Ctrl+C and `-t` stay responsive. Wrapping a command inherits stdio and
