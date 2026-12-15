@@ -1,0 +1,7 @@
+# Build output (build.ps1 / go build)
+/dist/
+*.exe
+
+# Go tooling
+*.test
+coverage.out
