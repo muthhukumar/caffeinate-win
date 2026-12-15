@@ -29,7 +29,7 @@ import (
 
 // version is overridden at release-build time with
 // -ldflags "-X main.version=<ver>".
-var version = "0.1.1"
+var version = "0.2.0"
 
 // reapplyInterval is how often the held assertions are re-applied. Windows
 // can drop execution-state and power requests across a resume or an AC/DC
@@ -73,6 +73,23 @@ Options (short forms match macOS caffeinate):
   -h, --help    Show this help.
   -V, --version Show version.
 
+SYSTEM holder (screen off, work continues):
+  --install-system-holder
+                Register and start a scheduled task "CaffeinateWin" running
+                caffeinate as SYSTEM (session 0) with the assertion flags
+                given here (default -i). Its power requests survive the
+                display turning off and session lock, unlike a normal
+                user-session caffeinate on Modern Standby. Requires an
+                elevated terminal. The display may turn off as usual;
+                background work keeps running.
+  --uninstall-system-holder
+                Stop and delete the CaffeinateWin task (elevated).
+  --status-system-holder
+                Show the CaffeinateWin task status (schtasks query).
+  --system-holder
+                Internal marker recorded in the task action; running with
+                it behaves exactly like a normal caffeinate invocation.
+
 Long forms --display, --idle, --system, --disk, --user-activity, --away,
 --timeout, --wait and --verbose are also accepted.
 
@@ -108,13 +125,15 @@ Notes/limitations (Windows, by design):
   - Closing the lid, pressing the power button, or an explicit user sleep
     request still sleep the PC. SetThreadExecutionState cannot override them.
   - The API does not stop the screen saver from starting.
-  - On Modern Standby (S0) laptops, holding the system awake also keeps
-    the machine out of low-power idle and drains battery; assertions are
-    released on exit. On battery-powered Modern Standby systems Windows
-    terminates system/execution power requests 5 minutes after the sleep
-    timeout, so a hold may lapse on battery; it is reliable on AC power.
-    For the most reliable hold on such machines also keep the display on
-    (-d).
+  - Modern Standby (S0): a user-session hold (-i alone) does NOT survive
+    the display turning off. Windows still enters Modern Standby at the
+    display timeout even with system/execution power requests held
+    (verified via powercfg /requests). For a reliable user-session hold
+    also keep the display on (-d). To let the display turn off while work
+    continues in the background, use --install-system-holder (elevated),
+    which holds requests as SYSTEM. On battery, Windows also terminates
+    system/execution requests 5 minutes after the sleep timeout on S0.
+    Holding awake drains battery; assertions are released on exit.
   - -m (disk idle) has no Windows equivalent and is ignored with a warning.
 `
 
@@ -132,6 +151,12 @@ type config struct {
 	waitSet      bool
 	verbose      bool
 	command      []string
+
+	// SYSTEM scheduled-task holder management (see system_windows.go).
+	systemHolder          bool // --system-holder (marker in the task action)
+	installSystemHolder   bool // --install-system-holder
+	uninstallSystemHolder bool // --uninstall-system-holder
+	statusSystemHolder    bool // --status-system-holder
 }
 
 // effective is the resolved behaviour: the continuous execution-state bits to
@@ -230,6 +255,14 @@ func parseArgs(args []string) (config, error) {
 				return cfg, errVersion
 			case "verbose":
 				cfg.verbose = true
+			case "system-holder":
+				cfg.systemHolder = true
+			case "install-system-holder":
+				cfg.installSystemHolder = true
+			case "uninstall-system-holder":
+				cfg.uninstallSystemHolder = true
+			case "status-system-holder":
+				cfg.statusSystemHolder = true
 			case "display":
 				cfg.display = true
 			case "idle":
@@ -598,6 +631,32 @@ func run(args []string) (exitCode int) {
 		return 2
 	}
 
+	// SYSTEM-holder management actions run before any assertion logic:
+	// they register/query/kill a scheduled task that runs caffeinate
+	// itself as SYSTEM. They cannot be combined with each other, a
+	// wrapped command, or -w.
+	actions := 0
+	for _, on := range []bool{cfg.installSystemHolder, cfg.uninstallSystemHolder, cfg.statusSystemHolder} {
+		if on {
+			actions++
+		}
+	}
+	if actions > 0 {
+		if actions > 1 || len(cfg.command) > 0 || cfg.waitSet {
+			fmt.Fprintln(os.Stderr, "caffeinate: --install-system-holder, --uninstall-system-holder and --status-system-holder are mutually exclusive and cannot be combined with a command or -w")
+			fmt.Fprint(os.Stderr, usageText)
+			return 2
+		}
+		switch {
+		case cfg.installSystemHolder:
+			return installSystemHolder(cfg)
+		case cfg.uninstallSystemHolder:
+			return uninstallSystemHolder()
+		default:
+			return statusSystemHolder()
+		}
+	}
+
 	eff := resolve(cfg)
 	for _, w := range eff.warnings {
 		fmt.Fprintf(os.Stderr, "caffeinate: warning: %s\n", w)
@@ -635,6 +694,9 @@ func run(args []string) (exitCode int) {
 		status.finishLine()
 	}()
 	logVerbose(cfg, "holding assertion(s): %s", strings.Join(eff.names, ", "))
+	if cfg.systemHolder {
+		logVerbose(cfg, "running as SYSTEM holder (power requests survive display-off/lock)")
+	}
 
 	// Modern power-request backend, held alongside the legacy execution
 	// state above. On Modern Standby (S0) systems the legacy

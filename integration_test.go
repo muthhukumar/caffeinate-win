@@ -118,7 +118,7 @@ func TestBinaryHelpAndVersion(t *testing.T) {
 	if res.code != 0 {
 		t.Errorf("--help exit = %d, want 0 (stderr=%q)", res.code, res.stderr)
 	}
-	for _, want := range []string{"Usage:", "-t timeout", "-w pid", "127"} {
+	for _, want := range []string{"Usage:", "-t timeout", "-w pid", "127", "--install-system-holder", "--uninstall-system-holder"} {
 		if !strings.Contains(res.stdout, want) {
 			t.Errorf("--help stdout does not contain %q:\n%s", want, res.stdout)
 		}
@@ -332,6 +332,19 @@ func generateCtrlC(pid int) error {
 		return fmt.Errorf("GenerateConsoleCtrlEvent returned 0")
 	}
 	return nil
+}
+
+func TestBinarySystemHolderStatus(t *testing.T) {
+	// Whether or not the task happens to be installed on this machine,
+	// the status query must succeed and say something about the task;
+	// installing it is an elevated, deliberate act not done by tests.
+	res := runCaffeinate(t, 30*time.Second, "--status-system-holder")
+	if res.code != 0 {
+		t.Fatalf("--status-system-holder exit = %d, want 0 (stdout=%q stderr=%q)", res.code, res.stdout, res.stderr)
+	}
+	if !strings.Contains(res.stdout, "CaffeinateWin") {
+		t.Errorf("status stdout %q does not mention the CaffeinateWin task", res.stdout)
+	}
 }
 
 func TestBinaryCtrlCWhileWaiting(t *testing.T) {

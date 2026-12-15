@@ -91,6 +91,29 @@ if ($LASTEXITCODE -ne 0) { throw "build failed" }
 caffeinate -w 1234
 ```
 
+### Screen off, work continues (SYSTEM holder, Modern Standby)
+
+For the common “step away, screen sleeps, download/build/server keeps
+running” case on a Modern Standby laptop, install the SYSTEM holder from
+an **elevated** terminal:
+
+```powershell
+caffeinate --install-system-holder -i   # add -t <duration> to bound it
+caffeinate --status-system-holder
+caffeinate --uninstall-system-holder    # elevated; stops + removes it
+```
+
+This registers a scheduled task named **`CaffeinateWin`** that runs the
+same `caffeinate.exe` (recorded by its full path at install time, so
+reinstall after moving/replacing the exe) as **SYSTEM** in session 0.
+Requests from session 0 survive the display-off transition and session
+lock that invalidate a user-session holder on S0, so the display may turn
+off at its normal timeout while background work keeps running. Verify
+registration any time with elevated `powercfg /requests` (look for
+`caffeinate.exe` under SYSTEM and EXECUTION with the
+`caffeinate-win: …` reason string). Uninstalling ends the holder and
+deletes the task; nothing else is left behind.
+
 ## Limitations (inherent to Windows, by design)
 
 - **Lid close, power button and explicit sleep still sleep the PC.**
@@ -99,17 +122,20 @@ caffeinate -w 1234
   computer to sleep", and this tool respects that.
 - **The screen saver is not stopped by the API** (per Microsoft docs),
   although holding the display assertion resets the display idle timer.
-- **Modern Standby (S0) laptops:** `ES_SYSTEM_REQUIRED` alone only resets
-  the idle timer and does **not** keep an S0 machine out of connected
-  standby once the display goes off (this is the classic PowerToys Awake
-  failure). caffeinate therefore also holds modern
-  `PowerRequestSystemRequired` + `PowerRequestExecutionRequired` power
-  requests for system holds. Two caveats remain, both from Windows itself:
-  on **battery**-powered Modern Standby systems those requests are
-  terminated 5 minutes after the sleep timeout, so a hold can lapse on
-  battery (it is reliable on AC); and keeping the machine out of low-power
-  idle drains battery while it runs. Prefer `-t` bounds on battery, and
-  add `-d` for the most reliable hold.
+- **Modern Standby (S0) laptops — the display-off caveat:**
+  `ES_SYSTEM_REQUIRED` alone only resets the idle timer, and even modern
+  `PowerRequestSystemRequired` + `PowerRequestExecutionRequired` requests
+  from a *user-session* process do not survive the display turning off:
+  Windows still enters Modern Standby at the display timeout (verified on
+  an S0-only laptop with `powercfg /requests` showing the requests
+  registered, then an `Idle Timeout` Modern Standby entry five minutes
+  after launch). caffeinate holds both APIs, and re-applies them every
+  30 s, but on S0 the reliable user-session hold is `-di` (display kept
+  on). If the screen may turn off while background work continues, use
+  the SYSTEM holder below. On **battery**, Windows additionally
+  terminates system/execution requests 5 minutes after the sleep timeout
+  on S0, so holds can lapse unplugged regardless. Holding a machine out
+  of low-power idle also drains battery; prefer `-t` bounds.
 - **Disk sleep (`-m`)** has no equivalent API; spinning down disks are not
   prevented, though keeping the system awake usually keeps them busy too.
 - Away mode (`-a`) is a legacy desktop feature; on Modern Standby hardware

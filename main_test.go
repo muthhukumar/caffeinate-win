@@ -578,10 +578,73 @@ func TestRunCommandSecondSignalTerminatesChild(t *testing.T) {
 	}
 }
 
+func TestParseSystemHolderFlags(t *testing.T) {
+	cfg := mustParse(t, "--install-system-holder", "-i")
+	if !cfg.installSystemHolder || !cfg.system {
+		t.Errorf("install parse = %+v, want installSystemHolder+system", cfg)
+	}
+	cfg = mustParse(t, "-d", "--system-holder")
+	if !cfg.systemHolder || !cfg.display {
+		t.Errorf("holder parse = %+v, want systemHolder+display", cfg)
+	}
+	cfg = mustParse(t, "--uninstall-system-holder")
+	if !cfg.uninstallSystemHolder {
+		t.Errorf("uninstall parse = %+v, want uninstallSystemHolder", cfg)
+	}
+	cfg = mustParse(t, "--status-system-holder")
+	if !cfg.statusSystemHolder {
+		t.Errorf("status parse = %+v, want statusSystemHolder", cfg)
+	}
+	// After a command they belong to the command, like every other flag.
+	cfg = mustParse(t, "echo", "--install-system-holder")
+	if cfg.installSystemHolder {
+		t.Errorf("--install-system-holder after command must not be parsed: %+v", cfg)
+	}
+}
+
+func TestBuildHolderArgs(t *testing.T) {
+	cases := []struct {
+		name string
+		cfg  config
+		want string
+	}{
+		{"no flags defaults to -i", config{}, "-i --system-holder"},
+		{"display and system", config{display: true, system: true}, "-d -i --system-holder"},
+		{"prevent sleep", config{preventSleep: true}, "-s --system-holder"},
+		{"away", config{away: true}, "-a --system-holder"},
+		{"user activity alone does not add -i", config{userActivity: true}, "-u --system-holder"},
+		{"timeout carried through", config{system: true, timeout: time.Hour, timeoutSet: true}, "-i --system-holder -t 1h0m0s"},
+		{"verbose carried through", config{system: true, verbose: true}, "-i --system-holder -v"},
+		{"timeout without assertion still defaults -i", config{timeout: 5 * time.Minute, timeoutSet: true}, "-i --system-holder -t 5m0s"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := buildHolderArgs(tc.cfg); got != tc.want {
+				t.Errorf("buildHolderArgs(%+v) = %q, want %q", tc.cfg, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRunSystemHolderActionConflicts(t *testing.T) {
+	for _, args := range [][]string{
+		{"--install-system-holder", "--uninstall-system-holder"},
+		{"--install-system-holder", "--status-system-holder"},
+		{"--uninstall-system-holder", "--status-system-holder"},
+		{"--install-system-holder", "make"}, // command wrapping not allowed
+		{"--status-system-holder", "-w", "123"},
+	} {
+		if code := run(args); code != 2 {
+			t.Errorf("run(%q) = %d, want 2 (usage error)", args, code)
+		}
+	}
+}
+
 func TestUsageTextDocumentsEveryOption(t *testing.T) {
 	for _, want := range []string{
 		"Usage:", "-d", "-i", "-s", "-m", "-u", "-a", "-t", "-w", "-v",
 		"--help", "--version", "127", "ES_SYSTEM_REQUIRED", "ES_DISPLAY_REQUIRED",
+		"--install-system-holder", "--uninstall-system-holder", "--status-system-holder",
 	} {
 		if !strings.Contains(usageText, want) {
 			t.Errorf("usage text does not mention %q", want)
