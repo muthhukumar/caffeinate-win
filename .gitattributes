@@ -1,0 +1,3 @@
+# Keep LF endings everywhere (including Windows checkouts) so `gofmt -l`
+# is stable: a CRLF checkout makes gofmt report every line as changed.
+* text=auto eol=lf

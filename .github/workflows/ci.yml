@@ -13,6 +13,7 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+          cache: false # no dependencies, hence no go.sum to cache against
 
       - name: Check formatting
         shell: pwsh
